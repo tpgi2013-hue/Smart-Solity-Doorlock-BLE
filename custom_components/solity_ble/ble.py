@@ -40,7 +40,7 @@ import base64
 import contextlib
 import logging
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from collections.abc import Callable
 from datetime import datetime
 
@@ -108,6 +108,13 @@ STATUS_DRAIN_TIMEOUT = 0.4
 RETRY_DELAY = 1.1
 # OPEN/CLOSE result byte: the deadbolt is already in the asked position.
 RESULT_ALREADY = 1
+
+# Standby keep-alive: the lock drops an idle BLE link after roughly 3-4 s
+# (field data: opens 3.1 s or less after standby took ~0.5 s, later ones
+# ~1-1.3 s because the link was gone). While a hold is active, ping the lock
+# with a status request this often, and reconnect at once if the link drops.
+KEEPALIVE_SECONDS = 1.5
+KEEPALIVE_RECV_TIMEOUT = 2.0
 
 
 class SolityBleError(Exception):
@@ -348,6 +355,11 @@ class SolityBleClient:
         self._function_listener: Callable[[SolityFunction], None] | None = None
         self._log_skip_until = 0.0
         self._function_skip_until = 0.0
+        # Standby keep-alive
+        self._keepalive_task: asyncio.Task | None = None
+        self._link_lost = asyncio.Event()
+        self.keepalive_reconnects = 0  # total since start (diagnostics)
+        self.hold_reconnects = 0  # during the current / last hold
 
     # ---- public API -----------------------------------------------------
 
@@ -424,6 +436,7 @@ class SolityBleClient:
         while held restarts the ``max_seconds`` timer without reconnecting.
         """
         async with self._lock:
+            new_hold = self._hold_handle is None
             self._cancel_hold()
             try:
                 await self._ensure_session()
@@ -434,6 +447,9 @@ class SolityBleClient:
             self._hold_handle = self.hass.loop.call_later(
                 max_seconds, self._hold_expired
             )
+            if new_hold:
+                self.hold_reconnects = 0
+            self._start_keepalive()
         self._notify_hold()
 
     async def async_release(self) -> None:
@@ -453,9 +469,71 @@ class SolityBleClient:
     async def async_shutdown(self) -> None:
         """Drop any warm session (integration unload)."""
         self._hold_listener = None
+        task, self._keepalive_task = self._keepalive_task, None
+        if task is not None:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
         async with self._lock:
             self._cancel_hold()
             await self._teardown()
+
+    # ---- standby keep-alive -------------------------------------------------
+
+    def _start_keepalive(self) -> None:
+        if self._keepalive_task is None or self._keepalive_task.done():
+            self._keepalive_task = self.hass.async_create_background_task(
+                self._keepalive_loop(), f"solity_ble keepalive {self.mac}"
+            )
+
+    def _on_disconnect(self, _client: object) -> None:
+        # Wakes the keep-alive loop so a held session reconnects at once.
+        self._link_lost.set()
+
+    async def _keepalive_loop(self) -> None:
+        """Keep a held session alive: ping it, and reconnect if it dropped."""
+        try:
+            while self._hold_handle is not None:
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(self._link_lost.wait(), KEEPALIVE_SECONDS)
+                async with self._lock:
+                    self._link_lost.clear()
+                    if self._hold_handle is None:
+                        break  # released, expired or used by a command
+                    if self._is_warm():
+                        if await self._ping():
+                            continue
+                        _LOGGER.debug("Solity BLE keep-alive: no reply, reconnecting")
+                    else:
+                        _LOGGER.debug("Solity BLE keep-alive: link dropped, reconnecting")
+                    await self._teardown()
+                    try:
+                        await self._ensure_session()
+                    except SolityBleError as err:
+                        _LOGGER.debug("Solity BLE keep-alive reconnect failed: %s", err)
+                        await asyncio.sleep(0.5)
+                        continue
+                    self.keepalive_reconnects += 1
+                    self.hold_reconnects += 1
+                    self._link_lost.clear()  # our own teardown, not a new drop
+                self._notify_hold()
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001
+            _LOGGER.exception("Solity BLE keep-alive loop stopped")
+        finally:
+            if self._keepalive_task is asyncio.current_task():
+                self._keepalive_task = None
+
+    async def _ping(self) -> bool:
+        """Status request on the held session; True when the lock answered."""
+        try:
+            await self._send(CMD_STATUS_REQ)
+            await self._await(ACK_STATUS, self._iv, KEEPALIVE_RECV_TIMEOUT)
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug("Solity BLE keep-alive ping failed: %s", err)
+            return False
+        return True
 
     # ---- session handling -------------------------------------------------
 
@@ -470,6 +548,7 @@ class SolityBleClient:
         if self._hold_handle is not None:
             self._hold_handle.cancel()
             self._hold_handle = None
+            self._link_lost.set()  # let the keep-alive loop see the hold ended
 
     def _hold_expired(self) -> None:
         handle = self._hold_handle
@@ -480,6 +559,7 @@ class SolityBleClient:
             if self._hold_handle is not handle:
                 return  # window was restarted, released or consumed by a command
             self._hold_handle = None
+            self._link_lost.set()
             await self._drain_log_safely()
             await self._teardown()
         self._notify_hold()
@@ -566,6 +646,7 @@ class SolityBleClient:
             BleakClientWithServiceCache,
             ble_device,
             self.mac,
+            disconnected_callback=self._on_disconnect,
             max_attempts=CONNECT_ATTEMPTS,
         )
         self._client = client
@@ -660,6 +741,11 @@ class SolityBleClient:
             if cmd in (CMD_OPEN, CMD_CLOSE, CMD_VOLUME) and done[3] != 0:
                 raise SolityBleRejected(cmd, done[3])
 
+            # Battery as read before the motor ran (the auth-time 0xD1 has been
+            # handled by now, queued ahead of the ack): the 0xD1 pushed right
+            # after an open/close is measured under load and reads ~6-9 % low.
+            pre_battery = self._status.battery if self._status is not None else None
+
             # Briefly drain to capture a pushed 0xD1 status.
             with contextlib.suppress(TimeoutError):
                 while True:
@@ -669,6 +755,20 @@ class SolityBleClient:
                     frame = _decode(raw, iv)
                     if len(frame) >= 3 and frame[0] == STX and frame[2] != ACK_ERROR:
                         self._note(frame)
+
+            if (
+                cmd in (CMD_OPEN, CMD_CLOSE)
+                and pre_battery is not None
+                and self._status is not None
+                and self._status.battery is not None
+                and self._status.battery < pre_battery
+            ):
+                _LOGGER.debug(
+                    "Solity BLE battery under load %s%%, keeping %s%%",
+                    self._status.battery,
+                    pre_battery,
+                )
+                self._status = replace(self._status, battery=pre_battery)
 
             _LOGGER.debug(
                 "Solity BLE 0x%02X OK (%s, %s session)",
