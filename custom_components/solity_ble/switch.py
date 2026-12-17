@@ -83,6 +83,14 @@ class SolityBleStandbySwitch(SwitchEntity):
     def is_on(self) -> bool:
         return self._client.holding
 
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        # Keep-alive reconnects: how often the lock dropped a held link.
+        return {
+            "hold_reconnects": self._client.hold_reconnects,
+            "keepalive_reconnects": self._client.keepalive_reconnects,
+        }
+
     async def async_added_to_hass(self) -> None:
         self._client.set_hold_listener(self._hold_changed)
 
