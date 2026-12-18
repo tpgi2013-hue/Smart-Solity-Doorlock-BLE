@@ -1,0 +1,66 @@
+# main에 manifest.json 버전이 바뀐 커밋이 들어오면 v<버전> 태그와 GitHub 릴리스를 자동으로 만든다.
+# 릴리스 제목·본문은 README "변경 이력"의 "### <버전> — 제목" 섹션에서 가져온다.
+# 이미 같은 태그가 있으면 아무것도 하지 않는다.
+name: Release on version bump
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - custom_components/solity_ble/manifest.json
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read version
+        id: ver
+        run: |
+          v=$(jq -r .version custom_components/solity_ble/manifest.json)
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "tag=v$v" >> "$GITHUB_OUTPUT"
+
+      - name: Skip if tag exists
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "${{ steps.ver.outputs.tag }}" >/dev/null 2>&1 \
+             || git ls-remote --exit-code --tags origin "refs/tags/${{ steps.ver.outputs.tag }}" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build notes from README
+        if: steps.check.outputs.exists == 'false'
+        id: notes
+        run: |
+          v="${{ steps.ver.outputs.version }}"
+          head=$(grep -m1 "^### ${v//./\\.}\b" README.md || true)
+          title="${head#\#\#\# }"
+          title="${title#${v}}"; title="${title# — }"
+          awk -v v="$v" '
+            $0 ~ "^### " v "([^0-9]|$)" {on=1; next}
+            on && /^##/ {exit}
+            on {print}
+          ' README.md | sed '/./,$!d' > notes.md
+          [ -s notes.md ] || echo "manifest 버전 $v" > notes.md
+          if [ -n "$title" ]; then name="v$v — $title"; else name="v$v"; fi
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+
+      - name: Create release
+        if: steps.check.outputs.exists == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ steps.ver.outputs.tag }}" \
+            --target "${{ github.sha }}" \
+            --title "${{ steps.notes.outputs.name }}" \
+            --notes-file notes.md
