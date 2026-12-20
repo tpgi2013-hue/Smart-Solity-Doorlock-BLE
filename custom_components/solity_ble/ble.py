@@ -116,6 +116,12 @@ RESULT_ALREADY = 1
 KEEPALIVE_SECONDS = 1.5
 KEEPALIVE_RECV_TIMEOUT = 2.0
 
+# The motor (our open/close, or the keypad/card/inside button) drags the
+# battery voltage down for a few seconds: status frames read then show ~6-9 %
+# less (68 % -> 59 %). Within this window after any motor run, a lower battery
+# reading is replaced by the last reading taken at rest.
+MOTOR_SAG_SECONDS = 12.0
+
 
 class SolityBleError(Exception):
     """A BLE command failed."""
@@ -360,6 +366,9 @@ class SolityBleClient:
         self._link_lost = asyncio.Event()
         self.keepalive_reconnects = 0  # total since start (diagnostics)
         self.hold_reconnects = 0  # during the current / last hold
+        # Battery at rest (see MOTOR_SAG_SECONDS)
+        self._motor_at = 0.0
+        self._rest_battery: int | None = None
 
     # ---- public API -----------------------------------------------------
 
@@ -488,6 +497,7 @@ class SolityBleClient:
 
     def _on_disconnect(self, _client: object) -> None:
         # Wakes the keep-alive loop so a held session reconnects at once.
+        _LOGGER.debug("Solity BLE link lost (holding=%s)", self._hold_handle is not None)
         self._link_lost.set()
 
     async def _keepalive_loop(self) -> None:
@@ -527,12 +537,14 @@ class SolityBleClient:
 
     async def _ping(self) -> bool:
         """Status request on the held session; True when the lock answered."""
+        t0 = time.monotonic()
         try:
             await self._send(CMD_STATUS_REQ)
             await self._await(ACK_STATUS, self._iv, KEEPALIVE_RECV_TIMEOUT)
         except Exception as err:  # noqa: BLE001
             _LOGGER.debug("Solity BLE keep-alive ping failed: %s", err)
             return False
+        _LOGGER.debug("Solity BLE keep-alive ping %.2fs", time.monotonic() - t0)
         return True
 
     # ---- session handling -------------------------------------------------
@@ -593,7 +605,7 @@ class SolityBleClient:
         cmd = frame[2]
         if cmd == ACK_STATUS:
             _LOGGER.debug("Solity BLE 0xD1 status frame: %s", frame.hex())
-            self._status = _parse_status(payload)
+            self._status = self._rest_corrected(_parse_status(payload))
         elif cmd == ACK_FUNCTION:
             _LOGGER.debug("Solity BLE 0xDA function frame: %s", frame.hex())
             self._function = _parse_function(payload)
@@ -604,7 +616,25 @@ class SolityBleClient:
                     _LOGGER.exception("Solity BLE function listener failed")
         elif cmd in EVENT_FRAMES:
             _LOGGER.debug("Solity BLE live event frame: %s", frame.hex())
+            if cmd in (EVENT_OPEN, EVENT_CLOSE):
+                self._motor_at = time.monotonic()
             self._emit([_parse_live_event(cmd, payload)])
+
+    def _rest_corrected(self, status: SolityStatus) -> SolityStatus:
+        """Keep the at-rest battery while a motor run drags the reading down."""
+        if status.battery is None:
+            return status
+        if time.monotonic() - self._motor_at > MOTOR_SAG_SECONDS:
+            self._rest_battery = status.battery
+            return status
+        if self._rest_battery is not None and status.battery < self._rest_battery:
+            _LOGGER.debug(
+                "Solity BLE battery under load %s%%, keeping %s%%",
+                status.battery,
+                self._rest_battery,
+            )
+            return replace(status, battery=self._rest_battery)
+        return status
 
     async def _await(self, want: int, iv: bytes | None, timeout: float) -> bytes:
         while True:
@@ -692,6 +722,7 @@ class SolityBleClient:
         self, cmd: int, suffix: bytes, ack: int, read_function: bool
     ) -> SolityStatus | None:
         async with self._lock:
+            t_run = time.monotonic()
             self._cancel_hold()
             warm = self._is_warm()
             try:
@@ -721,21 +752,29 @@ class SolityBleClient:
                 if read_function:
                     await self._read_function_safely()
                 await self._drain_log_safely()
+                _LOGGER.debug(
+                    "Solity BLE 0x%02X done incl. extras %.2fs", cmd, time.monotonic() - t_run
+                )
                 return result
             finally:
                 await self._teardown()
 
     async def _command(self, cmd: int, suffix: bytes, ack: int) -> SolityStatus | None:
         warm = self._is_warm()
+        t0 = time.monotonic()
         await self._ensure_session()
+        t_session = time.monotonic()
         client, iv = self._client, self._iv
         assert client is not None and iv is not None
         try:
             cmd_data = _time_key() + self.app_key + suffix
+            if cmd in (CMD_OPEN, CMD_CLOSE):
+                self._motor_at = time.monotonic()
             await client.write_gatt_char(
                 WRITE_UUID, _encrypt(_build(cmd, cmd_data), iv), response=True
             )
             done = await self._await(ack, iv, CMD_RECV_TIMEOUT)
+            t_ack = time.monotonic()
             # OPEN/CLOSE reply with a result byte; the 0xD1 status reply is
             # the payload itself (captured by _note), not a result.
             if cmd in (CMD_OPEN, CMD_CLOSE, CMD_VOLUME) and done[3] != 0:
@@ -770,11 +809,15 @@ class SolityBleClient:
                 )
                 self._status = replace(self._status, battery=pre_battery)
 
+            t_end = time.monotonic()
             _LOGGER.debug(
-                "Solity BLE 0x%02X OK (%s, %s session)",
+                "Solity BLE 0x%02X OK (%s, %s session) session %.2fs ack %.2fs drain %.2fs",
                 cmd,
                 self.mac,
                 "warm" if warm else "cold",
+                t_session - t0,
+                t_ack - t_session,
+                t_end - t_ack,
             )
             return self._status
         except TimeoutError as err:
