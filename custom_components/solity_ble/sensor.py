@@ -19,6 +19,7 @@ from homeassistant.const import (
     EntityCategory,
 )
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.event import async_track_time_change
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.util import dt as dt_util
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
@@ -114,7 +115,7 @@ async def async_setup_entry(
     entities.append(SolityBleRssiSensor(hass, entry))
     entities.append(SolityBleLastAccessSensor(entry, KIND_LAST))
     entities.append(SolityBleLastAccessSensor(entry, KIND_TIME))
-    entities.append(SolityBleLastAccessSensor(entry, KIND_LOG))
+    entities.append(SolityBleAccessLogSensor(entry))
     for desc in SETTING_SENSORS:
         entities.append(SolityBleSettingSensor(entry, desc))
     async_add_entities(entities)
@@ -155,8 +156,7 @@ class SolityBleLastAccessSensor(RestoreSensor):
     ``last_access``: the newest open, e.g. '지문 3번 (재현) · 18:05:41' (lock
     clock); an older entry read late does not replace it.
     ``last_access_time``: when the newest open happened (timestamp).
-    ``access_log``: every open as it is read, late ones included, so its
-    history is the full access list.
+    (The access list itself is ``SolityBleAccessLogSensor``.)
     All carry method / slot / person attributes and survive HA restarts (the
     lock hands each log entry out only once).
     """
@@ -173,8 +173,6 @@ class SolityBleLastAccessSensor(RestoreSensor):
         if kind == KIND_TIME:
             self._attr_device_class = SensorDeviceClass.TIMESTAMP
             self._attr_icon = "mdi:door-open"
-        elif kind == KIND_LOG:
-            self._attr_icon = "mdi:format-list-bulleted"
         else:
             self._attr_icon = "mdi:account-key"
         self._attr_extra_state_attributes = {}
@@ -200,13 +198,12 @@ class SolityBleLastAccessSensor(RestoreSensor):
     def _on_access(self, access: SolityAccess) -> None:
         if access.event_type != EVENT_TYPE_OPEN:
             return
-        if self._kind != KIND_LOG:
-            # 'Last' views only move forward.
-            prev = self._attr_extra_state_attributes.get("at")
-            if prev:
-                prev_at = dt_util.parse_datetime(prev)
-                if prev_at is not None and access.at < prev_at:
-                    return  # an older entry arriving late
+        # 'Last' views only move forward.
+        prev = self._attr_extra_state_attributes.get("at")
+        if prev:
+            prev_at = dt_util.parse_datetime(prev)
+            if prev_at is not None and access.at < prev_at:
+                return  # an older entry arriving late
         if self._kind == KIND_TIME:
             self._attr_native_value = access.at
         else:
@@ -217,6 +214,78 @@ class SolityBleLastAccessSensor(RestoreSensor):
             self._attr_native_value = _access_label(access)
         self._attr_extra_state_attributes = access.as_attributes()
         self.async_write_ha_state()
+
+
+MAX_TODAY_ENTRIES = 100
+
+
+class SolityBleAccessLogSensor(RestoreSensor):
+    """Today's opens: the state is how many, ``entries`` lists them.
+
+    Each entry is 'HH:MM:SS 방법' on the lock's clock, newest first; an older
+    entry read late is put in its place. The list starts over at midnight.
+    Every open (all days) also stays in the ``출입`` event entity's history.
+    """
+
+    _attr_has_entity_name = True
+    _attr_should_poll = False
+    _attr_translation_key = KIND_LOG
+    _attr_icon = "mdi:format-list-bulleted"
+    _attr_native_unit_of_measurement = "건"
+
+    def __init__(self, entry: SolityBleConfigEntry) -> None:
+        self._coordinator = entry.runtime_data.coordinator
+        self._attr_unique_id = f"{entry.data[CONF_MAC]}_{KIND_LOG}"
+        self._attr_device_info = _device_info(entry)
+        self._day = dt_util.now().date()
+        self._entries: list[str] = []
+        self._last: dict = {}
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        last = await self.async_get_last_state()
+        if last is not None:
+            day = last.attributes.get("date")
+            entries = last.attributes.get("entries")
+            if day == self._day.isoformat() and isinstance(entries, list):
+                self._entries = [str(e) for e in entries][:MAX_TODAY_ENTRIES]
+            self._last = {k: v for k, v in last.attributes.items() if k in _ACCESS_ATTRS}
+        self._update()
+        self.async_on_remove(self._coordinator.add_access_listener(self._on_access))
+        self.async_on_remove(
+            async_track_time_change(self.hass, self._midnight, hour=0, minute=0, second=0)
+        )
+
+    @callback
+    def _midnight(self, _now) -> None:
+        self._day = dt_util.now().date()
+        self._entries = []
+        self._update()
+        self.async_write_ha_state()
+
+    @callback
+    def _on_access(self, access: SolityAccess) -> None:
+        if access.event_type != EVENT_TYPE_OPEN:
+            return
+        at = dt_util.as_local(access.at)
+        if at.date() != self._day:
+            return  # another day's entry read late: only in the event history
+        line = f"{at.strftime('%H:%M:%S')} {access.summary}"
+        if line not in self._entries:
+            self._entries.append(line)
+            self._entries.sort(reverse=True)  # HH:MM:SS sorts as time
+            del self._entries[MAX_TODAY_ENTRIES:]
+        self._last = access.as_attributes()
+        self._update()
+        self.async_write_ha_state()
+
+    def _update(self) -> None:
+        self._attr_native_value = len(self._entries)
+        self._attr_extra_state_attributes = {
+            "date": self._day.isoformat(),
+            "entries": list(self._entries),
+            **self._last,
+        }
 
 
 _ACCESS_ATTRS = (
