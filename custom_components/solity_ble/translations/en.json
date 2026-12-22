@@ -1,19 +1,56 @@
 {
   "config": {
+    "flow_title": "{name}",
     "step": {
       "user": {
         "title": "Solity Doorlock (BLE)",
-        "description": "Open a Solity lock directly over Bluetooth (through HA's Bluetooth proxies), independent of the cloud.",
+        "description": "Open a Solity lock directly over Bluetooth (through HA's Bluetooth proxies), independent of the cloud. The lock needs a Solity Bluetooth pack. How do you want to get the lock's app key?",
+        "menu_options": {
+          "account": "Sign in with the Smart Solity account (recommended)",
+          "manual": "Enter the Bluetooth MAC and app key myself"
+        }
+      },
+      "account": {
+        "title": "Smart Solity account",
+        "description": "Use the lock owner's (master) account — invited member accounts don't get the app key. The password is used once to read the app key and is not stored; after setup everything stays local over Bluetooth. Signing in logs this account out of the Smart Solity phone app (one session per account): just sign in again on the phone.",
+        "data": {
+          "email": "E-mail",
+          "password": "Password"
+        }
+      },
+      "pick_lock": {
+        "title": "Which lock?",
+        "data": {
+          "lock": "Door lock"
+        }
+      },
+      "finish": {
+        "title": "Finish",
+        "description": "Solity locks HA's Bluetooth sees now: {found}\n\n**Read access log**: shows who opened the door and how. The lock hands each record to the first reader and deletes it, so records HA reads no longer appear in the Smart Solity app. You can change this later in the options.",
         "data": {
           "name": "Name",
           "mac": "Bluetooth MAC (e.g. 2C:02:9F:52:6B:43)",
-          "app_key": "App key (regDeviceAppKey, base64)"
+          "read_log": "Read access log (removes it from the Solity app)"
+        }
+      },
+      "manual": {
+        "title": "Enter manually",
+        "description": "The app key is the owner account's `regDeviceAppKey` (base64).\n\n**Read access log**: records HA reads no longer appear in the Smart Solity app.",
+        "data": {
+          "name": "Name",
+          "mac": "Bluetooth MAC (e.g. 2C:02:9F:52:6B:43)",
+          "app_key": "App key (regDeviceAppKey, base64)",
+          "read_log": "Read access log (removes it from the Solity app)"
         }
       }
     },
     "error": {
       "invalid_mac": "Not a valid Bluetooth MAC address (format AA:BB:CC:DD:EE:FF).",
-      "invalid_app_key": "Not a valid base64 app key."
+      "invalid_app_key": "Not a valid base64 app key.",
+      "invalid_auth": "Wrong e-mail or password.",
+      "cannot_connect": "Could not reach the Smart Solity server. Try again, or enter the app key manually.",
+      "no_locks": "No door lock on this account.",
+      "no_app_key": "This account has no app key for its locks — sign in with the lock owner's (master) account, or enter the app key manually."
     },
     "abort": {
       "already_configured": "This lock is already configured."
