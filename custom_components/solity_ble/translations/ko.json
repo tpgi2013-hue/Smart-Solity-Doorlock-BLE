@@ -1,19 +1,56 @@
 {
   "config": {
+    "flow_title": "{name}",
     "step": {
       "user": {
-        "title": "Solity 도어락 (BLE)",
-        "description": "솔리티 도어락을 클라우드 없이 블루투스로 직접 엽니다 (HA 블루투스 프록시 경유).",
+        "title": "Solity Doorlock (BLE)",
+        "description": "솔리티 도어락을 HA 블루투스(프록시 포함)로 직접 여닫습니다. 클라우드와 무관하게 동작하며, 도어락에 솔리티 블루투스팩이 있어야 합니다. 도어락 앱 키를 어떻게 넣을까요?",
+        "menu_options": {
+          "account": "스마트솔리티 계정으로 로그인 (추천)",
+          "manual": "블루투스 MAC과 앱 키를 직접 입력"
+        }
+      },
+      "account": {
+        "title": "스마트솔리티 계정",
+        "description": "도어락 **소유자(마스터) 계정**으로 로그인하세요. 초대받은 구성원 계정에는 앱 키가 없습니다. 비밀번호는 앱 키를 한 번 읽는 데만 쓰고 저장하지 않으며, 설정 후에는 블루투스로만 동작합니다. 계정당 로그인이 하나라 이 로그인으로 **휴대폰 스마트솔리티 앱이 로그아웃**됩니다 — 앱에서 다시 로그인하면 됩니다.",
+        "data": {
+          "email": "이메일",
+          "password": "비밀번호"
+        }
+      },
+      "pick_lock": {
+        "title": "어느 도어락인가요?",
+        "data": {
+          "lock": "도어락"
+        }
+      },
+      "finish": {
+        "title": "마무리",
+        "description": "지금 HA 블루투스에 보이는 솔리티 도어락: {found}\n\n**출입기록 읽기**: 누가 어떻게 열었는지 보여줍니다. 단, 도어락은 기록을 처음 읽어 간 쪽에 넘기고 지우기 때문에 **HA가 읽은 기록은 스마트솔리티 앱에 남지 않습니다.** 나중에 옵션에서 바꿀 수 있습니다.",
         "data": {
           "name": "이름",
           "mac": "블루투스 MAC (예: 2C:02:9F:52:6B:43)",
-          "app_key": "앱 키 (regDeviceAppKey, base64)"
+          "read_log": "출입기록 읽기 (솔리티 앱 기록에서 사라짐)"
+        }
+      },
+      "manual": {
+        "title": "직접 입력",
+        "description": "앱 키는 소유자 계정의 `regDeviceAppKey`(base64)입니다.\n\n**출입기록 읽기**: HA가 읽은 기록은 스마트솔리티 앱에 남지 않습니다.",
+        "data": {
+          "name": "이름",
+          "mac": "블루투스 MAC (예: 2C:02:9F:52:6B:43)",
+          "app_key": "앱 키 (regDeviceAppKey, base64)",
+          "read_log": "출입기록 읽기 (솔리티 앱 기록에서 사라짐)"
         }
       }
     },
     "error": {
       "invalid_mac": "올바른 블루투스 MAC 주소가 아닙니다 (형식 AA:BB:CC:DD:EE:FF).",
-      "invalid_app_key": "올바른 base64 앱 키가 아닙니다."
+      "invalid_app_key": "올바른 base64 앱 키가 아닙니다.",
+      "invalid_auth": "이메일 또는 비밀번호가 틀렸습니다.",
+      "cannot_connect": "스마트솔리티 서버에 연결하지 못했습니다. 다시 시도하거나 앱 키를 직접 입력하세요.",
+      "no_locks": "이 계정에 도어락이 없습니다.",
+      "no_app_key": "이 계정에는 도어락 앱 키가 없습니다 — 도어락 소유자(마스터) 계정으로 로그인하거나 앱 키를 직접 입력하세요."
     },
     "abort": {
       "already_configured": "이미 설정된 도어락입니다."
