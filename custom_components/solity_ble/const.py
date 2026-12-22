@@ -17,6 +17,9 @@ MAX_STATUS_MINUTES = 1440
 # auto-relocked, when no status frame confirms the real state. Matches the
 # open command's auto-relock window (second = 7) plus a small margin.
 OPTIMISTIC_UNLOCK_SECONDS = 9
+# A rejected open ("already open") is sent again at most this long after the
+# request: later the door may have been opened by hand, used and locked again.
+OPEN_RETRY_MAX_SECONDS = 5
 
 MANUFACTURER = "SOLITY"
 MODEL = "WELKOM (BLE)"

@@ -170,6 +170,12 @@ class SolityBleCoordinator(DataUpdateCoordinator[SolityStatus | None]):
             self.async_set_updated_data(status)
 
     @callback
+    def accept_read(self, status: SolityStatus) -> None:
+        """A real state read outside the regular poll (rejected command)."""
+        self.async_set_updated_data(status)
+        self._schedule_recheck(status)
+
+    @callback
     def _schedule_recheck(self, status: SolityStatus) -> None:
         """Re-read soon while the deadbolt reads retracted.
 

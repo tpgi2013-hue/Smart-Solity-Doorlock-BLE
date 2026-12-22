@@ -9,6 +9,7 @@ the cloud side is down, which is the whole point.
 from __future__ import annotations
 
 import logging
+import time
 from typing import Any
 
 from homeassistant.components.lock import LockEntity, LockEntityFeature
@@ -31,6 +32,7 @@ from .const import (
     DOMAIN,
     MANUFACTURER,
     MODEL,
+    OPEN_RETRY_MAX_SECONDS,
     OPTIMISTIC_UNLOCK_SECONDS,
 )
 from .coordinator import SolityBleCoordinator
@@ -119,19 +121,37 @@ class SolityBleLock(CoordinatorEntity[SolityBleCoordinator], LockEntity):
         # Resolve before any await: the entity context can be replaced by a
         # later call while this one waits on BLE.
         opener = kwargs.get("opener") or await self._opener_from_context()
+        started = time.monotonic()
+
+        @callback
+        def _accepted() -> None:
+            # The lock took the command: show 'unlocked' now, not after the
+            # status/log reads and hang-up that follow (~0.5 s).
+            if opener:
+                self.coordinator.note_remote_open(opener)
+            self._show_unlocked()
+
         try:
-            status = await self._client.async_open()
+            status = await self._client.async_open(on_ack=_accepted)
         except SolityBleRejected as err:
-            if await self._real_state_is(False):
+            if self._rejected_state_is(err, False) or await self._real_state_is(False):
                 # Already open (keypad, card or from inside) — nothing to do.
                 _LOGGER.info("Solity BLE open skipped: deadbolt already open")
                 self.async_write_ha_state()
                 return
+            if time.monotonic() - started > OPEN_RETRY_MAX_SECONDS:
+                # Checking took long (slow reconnect). The door was open when
+                # the lock answered and has locked since: opening it again now
+                # would unlock a door nobody is waiting at.
+                _LOGGER.warning("Solity BLE open not repeated: door was already open")
+                raise HomeAssistantError(
+                    "도어락이 이미 열려 있다고 답한 뒤 다시 잠겨 열기를 반복하지 않음"
+                ) from err
             # The lock said "already" but reads locked: a stale answer.
             # Try once more on a fresh connection.
             _LOGGER.warning("Solity BLE open rejected while locked (%s), retrying", err)
             try:
-                status = await self._client.async_open()
+                status = await self._client.async_open(on_ack=_accepted)
             except SolityBleError as err2:
                 _LOGGER.warning("Solity BLE open failed: %s", err2)
                 raise HomeAssistantError(f"BLE 열림 실패: {err2}") from err2
@@ -139,11 +159,13 @@ class SolityBleLock(CoordinatorEntity[SolityBleCoordinator], LockEntity):
             _LOGGER.warning("Solity BLE open failed: %s", err)
             raise HomeAssistantError(f"BLE 열림 실패: {err}") from err
 
-        if opener:
-            self.coordinator.note_remote_open(opener)
-        # The captured status predates the open (battery/counts valid), so keep
-        # it for the sensors but show 'unlocked' optimistically for the window.
+        # The captured status predates the open (battery/counts valid): only for
+        # the sensors, the entity shows 'unlocked' since _accepted.
         self.coordinator.apply_status(status)
+
+    @callback
+    def _show_unlocked(self) -> None:
+        """Show 'unlocked' for the auto-relock window, then the real state."""
         self._clear_relock()
         self._optimistic_unlocked = True
         self.async_write_ha_state()
@@ -166,6 +188,14 @@ class SolityBleLock(CoordinatorEntity[SolityBleCoordinator], LockEntity):
             self.hass, OPTIMISTIC_UNLOCK_SECONDS, _relock
         )
 
+    @callback
+    def _rejected_state_is(self, err: SolityBleRejected, locked: bool) -> bool:
+        """State read together with the rejection (no second connection)."""
+        if err.status is None or err.status.is_locked is not locked:
+            return False
+        self.coordinator.accept_read(err.status)
+        return True
+
     async def _real_state_is(self, locked: bool) -> bool:
         """After a rejected command, re-read status so the state is real.
 
@@ -184,7 +214,7 @@ class SolityBleLock(CoordinatorEntity[SolityBleCoordinator], LockEntity):
         try:
             status = await self._client.async_close()
         except SolityBleRejected as err:
-            if await self._real_state_is(True):
+            if self._rejected_state_is(err, True) or await self._real_state_is(True):
                 # Already locked — the shown state was stale.
                 _LOGGER.info("Solity BLE close skipped: deadbolt already locked")
                 self._clear_relock()
