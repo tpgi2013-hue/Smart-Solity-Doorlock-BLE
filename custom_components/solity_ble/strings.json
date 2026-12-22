@@ -106,7 +106,7 @@
         }
       },
       "access_log": {
-        "name": "Access log"
+        "name": "Today's access"
       }
     },
     "switch": {

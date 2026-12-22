@@ -106,7 +106,7 @@
         }
       },
       "access_log": {
-        "name": "출입 기록"
+        "name": "오늘 출입"
       }
     },
     "switch": {
