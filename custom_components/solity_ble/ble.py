@@ -116,11 +116,19 @@ RESULT_ALREADY = 1
 KEEPALIVE_SECONDS = 1.5
 KEEPALIVE_RECV_TIMEOUT = 2.0
 
-# The motor (our open/close, or the keypad/card/inside button) drags the
-# battery voltage down for a few seconds: status frames read then show ~6-9 %
-# less (68 % -> 59 %). Within this window after any motor run, a lower battery
-# reading is replaced by the last reading taken at rest.
+# Using the lock (motor, and already the lit keypad before the motor runs) drags
+# the battery voltage down for a few seconds: status frames read then show
+# ~6-9 % less (67 % -> 58 %). A lower reading within MOTOR_SAG_SECONDS of a
+# motor run is ignored; at any other time a drop of SAG_DROP or more counts
+# only once it has lasted SAG_CONFIRM_SECONDS.
 MOTOR_SAG_SECONDS = 12.0
+SAG_DROP = 3
+SAG_CONFIRM_SECONDS = 60.0
+
+# After "already in that state" the real state is read on the same connection;
+# the motor may still be turning, so look a few times.
+REJECT_STATUS_TRIES = 4
+REJECT_STATUS_PAUSE = 0.25
 
 
 class SolityBleError(Exception):
@@ -134,6 +142,8 @@ class SolityBleRejected(SolityBleError):
         super().__init__(f"command 0x{cmd:02X} rejected (result={result})")
         self.cmd = cmd
         self.result = result
+        # State read on the same connection right after the rejection.
+        self.status: SolityStatus | None = None
 
 
 @dataclass
@@ -369,12 +379,19 @@ class SolityBleClient:
         # Battery at rest (see MOTOR_SAG_SECONDS)
         self._motor_at = 0.0
         self._rest_battery: int | None = None
+        self._low_since: float | None = None
 
     # ---- public API -----------------------------------------------------
 
-    async def async_open(self) -> SolityStatus | None:
-        """Retract the deadbolt. Returns the status captured this session."""
-        return await self._run(CMD_OPEN, OPEN_SUFFIX, ACK_OPEN)
+    async def async_open(
+        self, on_ack: Callable[[], None] | None = None
+    ) -> SolityStatus | None:
+        """Retract the deadbolt. Returns the status captured this session.
+
+        ``on_ack`` is called the moment the lock accepts the command; the
+        status, access log and hang-up that follow take another ~0.5 s.
+        """
+        return await self._run(CMD_OPEN, OPEN_SUFFIX, ACK_OPEN, on_ack=on_ack)
 
     async def async_close(self) -> SolityStatus | None:
         """Throw the deadbolt. Returns the status captured this session."""
@@ -622,19 +639,28 @@ class SolityBleClient:
 
     def _rest_corrected(self, status: SolityStatus) -> SolityStatus:
         """Keep the at-rest battery while a motor run drags the reading down."""
-        if status.battery is None:
+        level, rest = status.battery, self._rest_battery
+        if level is None:
             return status
-        if time.monotonic() - self._motor_at > MOTOR_SAG_SECONDS:
-            self._rest_battery = status.battery
+        now = time.monotonic()
+        in_use = now - self._motor_at <= MOTOR_SAG_SECONDS
+        if rest is None or level >= rest:
+            self._rest_battery = level if rest is None or not in_use else rest
+            self._low_since = None
             return status
-        if self._rest_battery is not None and status.battery < self._rest_battery:
-            _LOGGER.debug(
-                "Solity BLE battery under load %s%%, keeping %s%%",
-                status.battery,
-                self._rest_battery,
-            )
-            return replace(status, battery=self._rest_battery)
-        return status
+        if not in_use:
+            if rest - level < SAG_DROP:
+                self._rest_battery = level
+                self._low_since = None
+                return status
+            if self._low_since is None:
+                self._low_since = now
+            elif now - self._low_since >= SAG_CONFIRM_SECONDS:
+                self._rest_battery = level
+                self._low_since = None
+                return status
+        _LOGGER.debug("Solity BLE battery under load %s%%, keeping %s%%", level, rest)
+        return replace(status, battery=rest)
 
     async def _await(self, want: int, iv: bytes | None, timeout: float) -> bytes:
         while True:
@@ -711,15 +737,25 @@ class SolityBleClient:
     # ---- commands -------------------------------------------------------
 
     async def _run(
-        self, cmd: int, suffix: bytes, ack: int, read_function: bool = False
+        self,
+        cmd: int,
+        suffix: bytes,
+        ack: int,
+        read_function: bool = False,
+        on_ack: Callable[[], None] | None = None,
     ) -> SolityStatus | None:
         try:
-            return await self._run_locked(cmd, suffix, ack, read_function)
+            return await self._run_locked(cmd, suffix, ack, read_function, on_ack)
         finally:
             self._notify_hold()
 
     async def _run_locked(
-        self, cmd: int, suffix: bytes, ack: int, read_function: bool
+        self,
+        cmd: int,
+        suffix: bytes,
+        ack: int,
+        read_function: bool,
+        on_ack: Callable[[], None] | None,
     ) -> SolityStatus | None:
         async with self._lock:
             t_run = time.monotonic()
@@ -727,13 +763,22 @@ class SolityBleClient:
             warm = self._is_warm()
             try:
                 try:
-                    result = await self._command(cmd, suffix, ack)
+                    result = await self._command(cmd, suffix, ack, on_ack)
                 except SolityBleError as err:
                     if isinstance(err, SolityBleRejected) and err.result == RESULT_ALREADY:
                         # "Already in that state" (e.g. opened by keypad or
                         # from inside) — a new connection gets the same
-                        # answer. Let the caller re-read the real state
-                        # instead of spending a second connection here.
+                        # answer. Read the real state on this connection and
+                        # hand it to the caller with the rejection.
+                        err.status = await self._status_after_reject(
+                            locked=cmd == CMD_CLOSE
+                        )
+                        await self._drain_log_safely()
+                        _LOGGER.debug(
+                            "Solity BLE 0x%02X: already done, checked in %.2fs",
+                            cmd,
+                            time.monotonic() - t_run,
+                        )
                         raise
                     # A warm session the lock already dropped, or a command
                     # that landed while the session was ending, fails.
@@ -746,7 +791,7 @@ class SolityBleClient:
                     )
                     await self._teardown()
                     await asyncio.sleep(RETRY_DELAY)
-                    result = await self._command(cmd, suffix, ack)
+                    result = await self._command(cmd, suffix, ack, on_ack)
                 # The command is done (door already open etc.); extras ride on
                 # the same connection and never fail the command.
                 if read_function:
@@ -759,7 +804,26 @@ class SolityBleClient:
             finally:
                 await self._teardown()
 
-    async def _command(self, cmd: int, suffix: bytes, ack: int) -> SolityStatus | None:
+    async def _status_after_reject(self, locked: bool) -> SolityStatus | None:
+        """Status on the current session, until it shows the wanted position."""
+        status: SolityStatus | None = None
+        for attempt in range(REJECT_STATUS_TRIES):
+            if attempt:
+                await asyncio.sleep(REJECT_STATUS_PAUSE)
+            if not self._is_warm() or not await self._ping():
+                break
+            status = self._status
+            if status is not None and status.is_locked is locked:
+                break
+        return status
+
+    async def _command(
+        self,
+        cmd: int,
+        suffix: bytes,
+        ack: int,
+        on_ack: Callable[[], None] | None = None,
+    ) -> SolityStatus | None:
         warm = self._is_warm()
         t0 = time.monotonic()
         await self._ensure_session()
@@ -779,11 +843,11 @@ class SolityBleClient:
             # the payload itself (captured by _note), not a result.
             if cmd in (CMD_OPEN, CMD_CLOSE, CMD_VOLUME) and done[3] != 0:
                 raise SolityBleRejected(cmd, done[3])
-
-            # Battery as read before the motor ran (the auth-time 0xD1 has been
-            # handled by now, queued ahead of the ack): the 0xD1 pushed right
-            # after an open/close is measured under load and reads ~6-9 % low.
-            pre_battery = self._status.battery if self._status is not None else None
+            if on_ack is not None:
+                try:
+                    on_ack()
+                except Exception:  # noqa: BLE001
+                    _LOGGER.exception("Solity BLE ack callback failed")
 
             # Briefly drain to capture a pushed 0xD1 status.
             with contextlib.suppress(TimeoutError):
@@ -794,20 +858,6 @@ class SolityBleClient:
                     frame = _decode(raw, iv)
                     if len(frame) >= 3 and frame[0] == STX and frame[2] != ACK_ERROR:
                         self._note(frame)
-
-            if (
-                cmd in (CMD_OPEN, CMD_CLOSE)
-                and pre_battery is not None
-                and self._status is not None
-                and self._status.battery is not None
-                and self._status.battery < pre_battery
-            ):
-                _LOGGER.debug(
-                    "Solity BLE battery under load %s%%, keeping %s%%",
-                    self._status.battery,
-                    pre_battery,
-                )
-                self._status = replace(self._status, battery=pre_battery)
 
             t_end = time.monotonic()
             _LOGGER.debug(
